@@ -91,8 +91,9 @@
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === "audio_format" && msg.sampleRate) playRate = msg.sampleRate;
+            if (msg.type === "keepalive") return;
             if (msg.text) log(msg.text, msg.level || "");
-            else log(ev.data);
+            else if (msg.type !== "status") log(ev.data);
           } catch (err) {
             log(ev.data);
           }
