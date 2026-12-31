@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Прогер — живой разговор</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    body { font-family: sans-serif; margin: 16px; background: #111; color: #eee; }
+    button { font-size: 18px; padding: 12px 16px; margin-right: 8px; }
+    #log { white-space: pre-wrap; margin-top: 16px; line-height: 1.4; }
+    .ok { color: #7d7; }
+    .bad { color: #f88; }
+  </style>
+</head>
+<body>
+  <h1>Прогер</h1>
+  <p>Прототип живого разговора. Микрофон стримится на локальный сервер.</p>
+  <button id="start">Начать разговор</button>
+  <button id="stop" disabled>Стоп</button>
+  <div id="log"></div>
+  <script>
+    const logEl = document.getElementById("log");
+    const startBtn = document.getElementById("start");
+    const stopBtn = document.getElementById("stop");
+    let ws, audioCtx, processor, source, stream, playTime = 0;
+    let sentBytes = 0, recvBytes = 0;
+
+    function log(text, cls) {
+      const line = document.createElement("div");
+      if (cls) line.className = cls;
+      line.textContent = text;
+      logEl.appendChild(line);
+    }
+
+    function floatTo16(float32) {
+      const out = new Int16Array(float32.length);
+      for (let i = 0; i < float32.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return out;
+    }
+
+    function playPcm16(buffer, sampleRate) {
+      const view = new Int16Array(buffer);
+      const f32 = new Float32Array(view.length);
+      for (let i = 0; i < view.length; i++) f32[i] = view[i] / 32768;
+      const audioBuf = audioCtx.createBuffer(1, f32.length, sampleRate);
+      audioBuf.copyToChannel(f32, 0);
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (playTime < now) playTime = now;
+      src.start(playTime);
+      playTime += audioBuf.duration;
+    }
+
+    async function start() {
+      log("Запрашиваю микрофон...");
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      audioCtx = new AudioContext({ sampleRate: 16000 });
+      source = audioCtx.createMediaStreamSource(stream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      const params = new URLSearchParams(location.search);
+      const configured = params.get("ws");
+      let wsUrl;
+      if (configured) {
+        wsUrl = configured;
+      } else if (location.hostname === "127.0.0.1" || location.hostname === "localhost") {
+        const proto = location.protocol === "https:" ? "wss://" : "ws://";
+        wsUrl = proto + location.host + "/ws";
+      } else {
+        log("Для GitHub Pages нужен адрес сервера в параметре ws=wss://...", "bad");
+        return;
+      }
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => log("Поток открыт", "ok");
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          log(ev.data);
+          return;
+        }
+        recvBytes += ev.data.byteLength;
+        playPcm16(ev.data, 16000);
+      };
+      ws.onclose = () => log("Поток закрыт");
+      processor.onaudioprocess = (ev) => {
+        if (!ws || ws.readyState !== 1) return;
+        const pcm = floatTo16(ev.inputBuffer.getChannelData(0));
+        ws.send(pcm.buffer);
+        sentBytes += pcm.byteLength;
+      };
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      log("Микрофон включён", "ok");
+    }
+
+    function stop() {
+      if (processor) processor.disconnect();
+      if (source) source.disconnect();
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (ws) ws.close();
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      log("Отправлено байт: " + sentBytes + ", получено байт: " + recvBytes);
+    }
+
+    startBtn.onclick = () => start().catch((err) => log("Ошибка: " + err.message, "bad"));
+    stopBtn.onclick = stop;
+    if (window.Telegram && Telegram.WebApp) {
+      Telegram.WebApp.ready();
+      Telegram.WebApp.expand();
+    }
+  </script>
+</body>
+</html>
