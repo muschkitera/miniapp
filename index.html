@@ -15,7 +15,7 @@
 </head>
 <body>
   <h1>Прогер</h1>
-  <p>Прототип живого разговора. Микрофон стримится на локальный сервер.</p>
+  <p>Живой разговор. Микрофон уходит на сервер, ответ агента звучит здесь.</p>
   <button id="start">Начать разговор</button>
   <button id="stop" disabled>Стоп</button>
   <div id="log"></div>
@@ -23,8 +23,8 @@
     const logEl = document.getElementById("log");
     const startBtn = document.getElementById("start");
     const stopBtn = document.getElementById("stop");
-    let ws, audioCtx, processor, source, stream, playTime = 0;
-    let sentBytes = 0, recvBytes = 0;
+    let ws, audioCtx, processor, source, stream, mute, playTime = 0;
+    let sentBytes = 0, recvBytes = 0, playRate = 16000;
 
     function log(text, cls) {
       const line = document.createElement("div");
@@ -57,33 +57,49 @@
       playTime += audioBuf.duration;
     }
 
-    async function start() {
-      log("Запрашиваю микрофон...");
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      audioCtx = new AudioContext({ sampleRate: 16000 });
-      source = audioCtx.createMediaStreamSource(stream);
-      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    function wsUrl() {
       const params = new URLSearchParams(location.search);
       const configured = params.get("ws");
-      let wsUrl;
-      if (configured) {
-        wsUrl = configured;
-      } else if (location.hostname === "127.0.0.1" || location.hostname === "localhost") {
+      if (configured) return configured;
+      if (location.hostname === "127.0.0.1" || location.hostname === "localhost") {
         const proto = location.protocol === "https:" ? "wss://" : "ws://";
-        wsUrl = proto + location.host + "/ws";
-      } else {
-        wsUrl = "wss://ai39kld.duckdns.org/ws";
+        return proto + location.host + "/ws";
       }
-      ws = new WebSocket(wsUrl);
+      return "wss://ai39kld.duckdns.org/ws";
+    }
+
+    async function start() {
+      log("Запрашиваю микрофон...");
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        video: false
+      });
+      audioCtx = new AudioContext({ sampleRate: 16000 });
+      playRate = audioCtx.sampleRate;
+      source = audioCtx.createMediaStreamSource(stream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      mute = audioCtx.createGain();
+      mute.gain.value = 0;
+      ws = new WebSocket(wsUrl());
       ws.binaryType = "arraybuffer";
-      ws.onopen = () => log("Поток открыт", "ok");
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "start", sampleRate: audioCtx.sampleRate }));
+        log("Поток открыт", "ok");
+      };
       ws.onmessage = (ev) => {
         if (typeof ev.data === "string") {
-          log(ev.data);
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "audio_format" && msg.sampleRate) playRate = msg.sampleRate;
+            if (msg.text) log(msg.text, msg.level || "");
+            else log(ev.data);
+          } catch (err) {
+            log(ev.data);
+          }
           return;
         }
         recvBytes += ev.data.byteLength;
-        playPcm16(ev.data, 16000);
+        playPcm16(ev.data, playRate);
       };
       ws.onclose = () => log("Поток закрыт");
       processor.onaudioprocess = (ev) => {
@@ -93,14 +109,16 @@
         sentBytes += pcm.byteLength;
       };
       source.connect(processor);
-      processor.connect(audioCtx.destination);
+      processor.connect(mute);
+      mute.connect(audioCtx.destination);
       startBtn.disabled = true;
       stopBtn.disabled = false;
-      log("Микрофон включён", "ok");
+      log("Микрофон включён, локальное эхо выключено", "ok");
     }
 
     function stop() {
       if (processor) processor.disconnect();
+      if (mute) mute.disconnect();
       if (source) source.disconnect();
       if (stream) stream.getTracks().forEach((t) => t.stop());
       if (ws) ws.close();
