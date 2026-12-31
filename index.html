@@ -72,8 +72,7 @@
         const proto = location.protocol === "https:" ? "wss://" : "ws://";
         wsUrl = proto + location.host + "/ws";
       } else {
-        log("Для GitHub Pages нужен адрес сервера в параметре ws=wss://...", "bad");
-        return;
+        wsUrl = "wss://ai39kld.duckdns.org/ws";
       }
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
