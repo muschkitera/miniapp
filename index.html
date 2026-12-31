@@ -26,6 +26,13 @@
     const stopBtn = document.getElementById("stop");
     let ws, audioCtx, processor, source, stream, mute, playTime = 0;
     let sentBytes = 0, recvBytes = 0, playRate = 16000;
+    const SILENCE_MS = 450;
+    const SPEECH_RMS = 0.012;
+    let speechActive = false;
+    let lastSpeechAt = 0;
+    let playbackActive = false;
+    let playbackEndTimer = null;
+    const PLAYBACK_TAIL_MS = 220;
 
     function log(text, cls) {
       const line = document.createElement("div");
@@ -43,7 +50,28 @@
       return out;
     }
 
+    function setMicCapture(enabled) {
+      playbackActive = !enabled;
+      if (stream) {
+        stream.getAudioTracks().forEach((t) => {
+          t.enabled = enabled;
+        });
+      }
+      if (enabled) {
+        speechActive = false;
+        lastSpeechAt = 0;
+      }
+    }
+
+    function schedulePlaybackEnd() {
+      if (!audioCtx) return;
+      const delayMs = Math.max(0, (playTime - audioCtx.currentTime) * 1000) + PLAYBACK_TAIL_MS;
+      if (playbackEndTimer) clearTimeout(playbackEndTimer);
+      playbackEndTimer = setTimeout(() => setMicCapture(true), delayMs);
+    }
+
     function playPcm16(buffer, sampleRate) {
+      setMicCapture(false);
       const view = new Int16Array(buffer);
       const f32 = new Float32Array(view.length);
       for (let i = 0; i < view.length; i++) f32[i] = view[i] / 32768;
@@ -56,6 +84,17 @@
       if (playTime < now) playTime = now;
       src.start(playTime);
       playTime += audioBuf.duration;
+      schedulePlaybackEnd();
+    }
+
+    function emitUtteranceFlush() {
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({ type: "utterance_flush", pass: 1 }));
+      setTimeout(() => {
+        if (ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: "utterance_flush", pass: 2 }));
+        }
+      }, 900);
     }
 
     function wsUrl() {
@@ -93,6 +132,11 @@
             const msg = JSON.parse(ev.data);
             if (msg.type === "audio_format" && msg.sampleRate) playRate = msg.sampleRate;
             if (msg.type === "keepalive") return;
+            if (msg.type === "playback") {
+              setMicCapture(!msg.active);
+              if (msg.active) schedulePlaybackEnd();
+              return;
+            }
             if (msg.text) log(msg.text, msg.level || "");
             else if (msg.type !== "status") log(ev.data);
           } catch (err) {
@@ -106,9 +150,24 @@
       ws.onclose = () => log("Поток закрыт");
       processor.onaudioprocess = (ev) => {
         if (!ws || ws.readyState !== 1) return;
-        const pcm = floatTo16(ev.inputBuffer.getChannelData(0));
-        ws.send(pcm.buffer);
-        sentBytes += pcm.byteLength;
+        const channel = ev.inputBuffer.getChannelData(0);
+        const pcm = floatTo16(channel);
+        if (!playbackActive) {
+          ws.send(pcm.buffer);
+          sentBytes += pcm.byteLength;
+        }
+        if (playbackActive) return;
+        let sum = 0;
+        for (let i = 0; i < channel.length; i++) sum += channel[i] * channel[i];
+        const rms = Math.sqrt(sum / channel.length);
+        const now = Date.now();
+        if (rms > SPEECH_RMS) {
+          speechActive = true;
+          lastSpeechAt = now;
+        } else if (speechActive && now - lastSpeechAt >= SILENCE_MS) {
+          speechActive = false;
+          emitUtteranceFlush();
+        }
       };
       source.connect(processor);
       processor.connect(mute);
